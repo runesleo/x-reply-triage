@@ -1,11 +1,15 @@
+import hashlib
+import io
 import json
 import shlex
 import sys
 import tempfile
 import textwrap
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import x_reply_triage as xrt
 
@@ -206,6 +210,216 @@ class ModelPass(unittest.TestCase):
             result = xrt.triage(DEMO, llm_cmd=script(tmp, "llm.py", "import sys; sys.exit(3)"))
         self.assertTrue(result["llm"].startswith("failed"))
         self.assertEqual(labels(result)["demo_agent_harness_daily"], "ai_like")
+
+
+class DefensiveParsing(unittest.TestCase):
+    def test_bad_recent_and_post_text(self):
+        for recent in (None, 1, "posts", {}, tuple(burst())):
+            self.assertEqual(xrt.author_features(recent), {"n": 0})
+        posts = [{"created_at": T0.isoformat(), "text": v} for v in (None, {}, ["spam"])]
+        posts.append({"created_at": T0.isoformat()})
+        f = xrt.author_features([None, 1, [], *posts])
+        self.assertEqual(f["n"], 4)
+        self.assertEqual(f["samples"], ["", "", ""])
+        self.assertEqual((f["spam_share"], f["theme_share"], f["dup_share"]), (0, 0, 0))
+        mixed = [dict(p, text=v) for p, v in zip(posts, ("", None, "same", "same"))]
+        self.assertEqual(xrt.author_features(mixed)["dup_share"], 0.25)
+
+    def test_duplicate_handles_keep_first_largest_sample(self):
+        authors = {"alice": {"recent": burst(1)}, "Alice": {"recent": burst(3, likes=7)},
+                   "ALICE": {"recent": burst(3)}, "@alice": {"recent": []},
+                   "@Alice": {"error": "failed", "recent": burst(5)}}
+        result = xrt.triage({"authors": authors, "replies": [{"author": "@alice"}]})
+        self.assertEqual(result["items"][0]["features"], xrt.author_features(burst(3, likes=7)))
+
+    def test_likes(self):
+        for value in (True, False, None, {}, [], "N/A", -2, "-3", float("inf"), float("nan"), "Infinity"):
+            self.assertEqual(xrt._parse_likes(value), 0, repr(value))
+        for value in (12, 12.9, "12", " 12.5 "):
+            self.assertEqual(xrt._parse_likes(value), 12)
+        posts = [dict(p, likes=v) for p, v in zip(burst(), ["12", {}, "N/A", 5.8])]
+        self.assertEqual(xrt.author_features(posts)["median_likes"], 2.5)
+        self.assertEqual(xrt.author_features(burst(2, likes=10**400))["median_likes"], 10**400)
+
+    def test_bad_collections_and_records(self):
+        for bad in (None, 1, "bad", []):
+            self.assertEqual(xrt.triage({"authors": bad, "replies": [{}]})["items"][0]["label"], "unverified")
+        for bad in (None, 1, "bad", {"author": "me"}):
+            self.assertEqual(xrt.triage({"replies": bad})["items"], [])
+        data = {"authors": {"bad": [], "other": None, "ok": {"recent": burst(1)}},
+                "replies": [None, [], "bad", {"author": "bad"}, {"author": {}},
+                            {"author": "ok", "text": None}, {"author": "ok", "text": ["spam"]}]}
+        result = xrt.triage(data)
+        self.assertEqual([i["label"] for i in result["items"]], ["unverified"] * 2 + ["human"] * 2)
+        self.assertEqual([i["text"] for i in result["items"][2:]], ["", ""])
+        self.assertIn("4 replies", xrt.render_md(result))
+
+    def test_account_matching_and_counts_preserve_display_handles(self):
+        handles = ["@Alice", "alice", "  @@ALICE ", "@", "@@"]
+        result = xrt.triage({"authors": {"Alice": {"recent": burst(1)}},
+                             "replies": [{"author": h} for h in handles]})
+        self.assertEqual([i["author"] for i in result["items"]], handles)
+        self.assertEqual(result["counts"]["replies"]["human"], 3)
+        self.assertEqual(result["counts"]["accounts"]["human"], 1)
+        self.assertIn("5 replies from 3 accounts", xrt.render_md(result))
+
+    def test_owner_filtered_after_lookup_and_on_failed_lookup(self):
+        rows = [{"id": "1", "user": {"restId": "1"}}, {"id": "2", "user": {"restId": "2"}},
+                {"id": "3", "user": {"screenName": "ME"}}]
+        with patch.object(xrt, "xreach_json", side_effect=[{}, rows, {"user": {"screenName": "@mE"}},
+                                                           RuntimeError("lookup failed")]):
+            result = xrt.collect("Me", "2026-01-01", pause=0, log=lambda _: None)
+        self.assertEqual(result["authors"], {"id:2": {"error": "RuntimeError: lookup failed"}})
+        self.assertEqual([r["id"] for r in result["replies"]], ["2"])
+
+
+class Verdicts(unittest.TestCase):
+    def test_noisy_fenced_json_and_invalid_ids(self):
+        data = {"replies": [{}, {"id": 1}, {"id": ""}, {"id": " "}, {"id": "1"}, {"id": "2"}]}
+        output = '[info] [] [{}] [42] \n```json\n[{"id":"1","label":"human"}, {"id":2,"label":"spam"}]\n``` [done]'
+        with patch.object(xrt.subprocess, "run", return_value=xrt.subprocess.CompletedProcess([], 0, output)):
+            result = xrt.triage(data, llm_cmd="model")
+        self.assertEqual(result["llm"], "ok (3/6)")
+        self.assertEqual([i["label"] for i in result["items"]],
+                         ["unverified", "human", "unverified", "unverified", "human", "spam"])
+
+    def test_best_matching_verdict_array(self):
+        data = {"replies": [{"id": " 0 "}, {"id": 1}, {"id": True}, {"id": "True"}]}
+        output = """
+        [{"id":"other","label":"human"}]
+        [{"id":0,"label":"spam"},{"id":1,"label":"spam"}]
+        [{"id":0,"label":"human"},{"id":" 1 ","why":"reviewed"},{"id":true,"label":"spam"}]
+        [{"id":0},{"id":1}]
+        [{"id":0,"label":"spam"},{"id":"other","label":"spam"}]
+        """
+        with patch.object(xrt.subprocess, "run", return_value=xrt.subprocess.CompletedProcess([], 0, output)):
+            result = xrt.triage(data, llm_cmd="model")
+        self.assertEqual(result["llm"], "ok (2/4)")
+        self.assertEqual([i["label"] for i in result["items"]], ["human"] + ["unverified"] * 3)
+        self.assertEqual(result["items"][1]["llm_note"], "reviewed")
+
+    def test_blank_command_skips_model(self):
+        with patch.object(xrt.subprocess, "run") as run:
+            self.assertIsNone(xrt.triage({"replies": [{}]}, llm_cmd=" \t ")["llm"])
+            run.assert_not_called()
+
+    def test_unusable_model_output(self):
+        for code, output in [(0, "[info] [1] [done]"), (3, '[{"id":"1"}]')]:
+            with patch.object(xrt.subprocess, "run", return_value=xrt.subprocess.CompletedProcess([], code, output)):
+                with self.assertRaises(RuntimeError):
+                    xrt.llm_pass([], "model", "en")
+
+    def test_verdict_strings_and_inline_markdown(self):
+        values = [None, True, 42, ["x"], {}, " \t ", "  hello\r\n# title\t- [x](y)  "]
+        verdicts = {str(i): {"label": "human", "draft": v, "why": v} for i, v in enumerate(values)}
+        data = {"owner": "me\r# owner", "replies": [{"id": k, "author": "a\n- author"} for k in verdicts]}
+        with patch.object(xrt, "llm_pass", return_value=verdicts):
+            result = xrt.triage(data, llm_cmd="model")
+        for item in result["items"][:-1]:
+            self.assertNotIn("draft", item)
+            self.assertNotIn("llm_note", item)
+        item = result["items"][-1]
+        self.assertEqual(item["draft"], values[-1].strip())
+        self.assertEqual(item["llm_note"], item["draft"])
+        item["reasons"] = ["ok\n# reason"]
+        out = xrt.render_md(result)
+        self.assertIn("@me # owner", out)
+        self.assertIn("@a - author", out)
+        self.assertIn("  - ok # reason", out)
+        for field in ("draft", "note"):
+            self.assertIn(f"  - {field}: " + r"hello # title - \[x\]\(y\)", out.splitlines())
+        self.assertNotRegex(out, r"[\r\t]|\n(?:# title|- author)")
+
+
+class CliAndFiles(unittest.TestCase):
+    def assert_cli_error(self, *args):
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(xrt.main(list(args)), 2)
+        self.assertTrue(err.getvalue().startswith("error: "))
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_input_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "input")
+            self.assert_cli_error("triage", tmp)
+            self.assert_cli_error("triage", str(path))
+            for payload in (b"\xff", b"{", b"null", b"[]", b"42", b"[" * 2000 + b"]" * 2000):
+                path.write_bytes(payload)
+                self.assert_cli_error("triage", str(path))
+            with patch.object(xrt.json, "loads", side_effect=ValueError("integer too long")):
+                self.assert_cli_error("triage", str(path))
+
+    def test_collect_validation(self):
+        with patch.object(xrt, "collect") as collect:
+            for owner in ("", "   ", " @@@ ", "@ @", "@ me", "OR", "a OR b", "from:me", "a-b", "é"):
+                self.assert_cli_error("collect", "--owner", owner)
+            for since in ("2026-02-29", "2026-01-1", "20260201", "2026-13-01", "tomorrow"):
+                self.assert_cli_error("collect", "--owner", "me", "--since", since)
+            collect.assert_not_called()
+
+    def test_collect_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["collect", "--owner", "me_1", "--out", str(Path(tmp, "out"))]
+            for failure in (RuntimeError("search failed"), xrt.subprocess.SubprocessError("timeout"), None):
+                with patch.object(xrt, "collect", return_value={}, side_effect=failure), \
+                        patch.object(xrt, "_atomic_write_text", side_effect=OSError("write failed")):
+                    with redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(xrt.main(args), 1)
+                    self.assertEqual(err.getvalue(), f"error: {failure or 'write failed'}\n")
+
+    def test_atomic_utf8_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "out")
+            xrt._atomic_write_text(path, "中文\n\ud800\n")
+            self.assertEqual(path.read_bytes(), "中文\n?\n".encode("utf-8"))
+
+    def test_collect_atomic_output(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(xrt, "collect", return_value={"coverage": {}}) as collect:
+            path = Path(tmp, "data", "replies.json")
+            with patch.object(xrt.os, "replace", wraps=xrt.os.replace) as replace:
+                self.assertEqual(xrt.main(["collect", "--owner", " @Me ", "--since", "2024-02-29", "--out", str(path)]), 0)
+            self.assertEqual(collect.call_args.args[:2], ("Me", "2024-02-29"))
+            self.assertEqual(replace.call_args.args[1], path)
+            self.assertEqual(json.loads(path.read_text()), {"coverage": {}})
+
+    def test_failed_replace_preserves_original_and_removes_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "old")
+            path.write_text("old")
+
+            def fail(src, dst):
+                self.assertEqual(Path(src).parent, path.parent)
+                self.assertEqual(Path(src).read_text(), "new")
+                self.assertEqual(path.read_text(), "old")
+                raise OSError("failed")
+
+            with patch.object(xrt.os, "replace", side_effect=fail), self.assertRaises(OSError):
+                xrt._atomic_write_text(path, "new")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            self.assertEqual(path.read_text(), "old")
+
+    def test_render_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(xrt, "render_md", side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                xrt.write_outputs({}, Path(tmp))
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_demo_output_matches_original_bytes(self):
+        # SHA-256 of the original Markdown and JSON with only the clock fixed.
+        hashes = {
+            "en": ("78a1d78fe088065f68cb3c62b1842daaee0bd81d8594c0e9a128556293e537b0",
+                   "a0ae1b5de846841df61c492b86dd6833f25574f1b75ab3c0dcf2197970ef7d4e"),
+            "zh": ("0ed35ba06fe16781f36d68236bb134cfb103cd5692e00b3764434ef6bd03b987",
+                   "97005597f1761731b6326502eb1d07849de6869456ec9426242ed5340a441d2d"),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(xrt, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            for lang, expected in hashes.items():
+                with patch.object(xrt.os, "replace", wraps=xrt.os.replace) as replace:
+                    self.assertEqual(xrt.main(["demo", "--lang", lang, "--out-dir", tmp]), 0)
+                self.assertEqual(replace.call_count, 2)
+                for ext, digest in zip(("md", "json"), expected):
+                    self.assertEqual(hashlib.sha256(Path(tmp, "triage." + ext).read_bytes()).hexdigest(), digest, lang)
 
 
 if __name__ == "__main__":
